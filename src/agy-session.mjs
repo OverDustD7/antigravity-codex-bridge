@@ -2,9 +2,12 @@ import { readFileSync } from 'node:fs';
 import { invoke, upgradeDormantBridge } from './client.mjs';
 import { isBridgeProject } from './desktop.mjs';
 import { daily, scriptCommand } from './config.mjs';
+import { antigravityCadence } from './protocol.mjs';
+import { notifyBackgroundWait } from './agy-wait-notice.mjs';
 
 try {
-  const { conversationId, workspacePaths, fullyIdle, terminationReason } = JSON.parse(readFileSync(0, 'utf8'));
+  const event = JSON.parse(readFileSync(0, 'utf8'));
+  const { conversationId, workspacePaths, fullyIdle, terminationReason } = event;
   const checkAtStop = process.argv[2] === 'stop';
   const request = (name, args) => invoke(name, args, AbortSignal.timeout(8000));
   const command = scriptCommand(daily ? 'daily.mjs' : 'agy-receipt-wait.mjs');
@@ -15,6 +18,10 @@ try {
     console.log('{}');
   } else if (checkAtStop) {
     if (!fullyIdle || terminationReason !== 'model_stop') {
+      if (daily) {
+        try { notifyBackgroundWait(event); }
+        catch (error) { console.error(`Antigravity wait notification: ${error.code ?? 'NOTICE_FAILED'}`); }
+      }
       console.log('{"decision":"stop"}');
     } else {
       const result = await request('agy_watch_guard', { conversationId });
@@ -29,14 +36,15 @@ try {
     const result = await request('agy_register_session', { conversationId, workspacePaths });
     const status = result.ok ? await request('agy_watch_status', { conversationId }) : {};
     const missing = (status.watches ?? []).filter(watch => !watch.waiting);
-    const directionOnly = status.reportingMode === 'direction_only';
-    if (daily && process.argv[2] === 'pre' && result.ok && !result.created && !missing.length && !directionOnly) {
+    if (daily && process.argv[2] === 'pre' && result.ok && !result.created && !missing.length) {
       console.log('{}');
       process.exit(0);
     }
     const systemMessage = result.ok ? [
       `当前 ${daily ? '日常协作' : '桥接项目'}的 Antigravity 会话编号为 ${conversationId}。派工与回执等待沿用这个编号。`,
-      ...(directionOnly ? ['省额度模式已开启。每个已确认的回合结束、用户明确索要的回执和需要及时纠偏的路线问题照常提示。其他进度留在收件箱。回合结束后结合原任务判断，有未完成的授权工作才接续 Codex。'] : []),
+      status.reportingMode === 'direction_only'
+        ? 'Gemini 额度保护已开启。例行进度留在收件箱。已确认的回合结束和中断、用户明确索要的回复及需要及时纠偏的事项照常送达。'
+        : antigravityCadence,
       ...missing.map(resume)
     ].join('\n') : '协作桥未能登记桌面会话。可使用后台等待与收件箱。';
     console.log(JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage } }] }));

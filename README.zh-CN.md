@@ -62,9 +62,11 @@ codex mcp list
 
 每个已监听的 Codex 回合结束后都会发一次回执，即使回合中已经报过进度。Antigravity 收到后查原任务，有已授权的待办才接续。任务完成后汇总结果并停止对应等待。你明确要求在回合中答复时，Antigravity 可用 `expectReport: true` 登记，回执会送到发起的会话。
 
+在 Windows 上，Antigravity 把 Codex 回执等待挂到后台时，桥会在系统通知中显示最新一条可见回复的简短预览。预览随 Windows 的 Antigravity 通知设置显示。
+
 ### 可选的省额度开关
 
-在 v0.2.1 解压目录或源码根目录打开 PowerShell。以下三条命令分别用于开启、查看当前设置和恢复常规投递。新安装默认使用常规模式，设置作用于本机日常桥，重启后保留。
+在解压目录或源码根目录打开 PowerShell。以下三条命令分别用于开启、查看当前设置和恢复常规投递。新安装默认使用常规模式，设置作用于本机日常桥，重启后保留。
 
 ```powershell
 '{"mode":"direction_only"}' | node .\src\daily.mjs control bridge_reporting_mode --stdin
@@ -106,6 +108,9 @@ node .\src\daily.mjs control bridge_shutdown
 - 如果找不到 `codex.exe`，把官方 CLI 的可执行文件加入 `PATH`，或在启动桥之前把 `BRIDGE_CODEX_EXE` 设为它的实际绝对路径。
 - 如果回执等待断线，保存最后确认的 `nextCursor`，先查 `codex_inbox`。MCP 工具暂时不可用时，可以用会话钩子给出的备用脚本。
 - 派工返回 `CODEX_MESSAGE_NOT_SENT` 时，等 Codex 恢复连接后用原请求编号和原参数重试。返回 `REQUEST_IN_FLIGHT_OR_UNCERTAIN` 时，先到原聊天核对是否收到。
+- 项目显示 `root_mismatch` 时，先核对侧栏目录和原生项目目录。映射修正后，用原请求编号和原参数重试。
+- 新聊天显示 `desktop_catalog_sync` 时，侧栏归属仍待确认。可以用返回的 `threadUrl` 打开原聊天并查看待审批事项。新聊天沿用 App Server 的原生权限默认值。
+- 如果 Codex 内置浏览器提示标签属于其他任务，相关归属由 Codex 桌面管理。 [Codex 浏览器故障记录](https://github.com/openai/codex/issues/64115)
 - 本机使用 Node.js 24.20.0、Antigravity CLI 1.5.16 和 Codex CLI `0.171.0-alpha.13` 自带的 App Server 验证。安装器使用本机隔离配置和测试数据。全新 Windows 账号下的完整桌面安装尚未验收。
 
 ## 问题反馈

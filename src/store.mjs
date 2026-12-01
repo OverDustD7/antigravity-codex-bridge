@@ -8,7 +8,7 @@ export const dailyReceiptWakeFilter = `${receiptWakeFilter} AND (
   (kind IN ('decision', 'agy_message') AND json_extract(body, '$.attention') = 'course_correction')
   OR (kind IN ('turn_completed', 'turn_fallback', 'turn_error') AND json_extract(body, '$.dailyTurnEnd') = 1)
   OR ${dailyReplyTarget} IS NOT NULL
-  OR NOT EXISTS (SELECT 1 FROM daily_reporting WHERE direction_only = 1 OR seq <= manual_through)
+  OR NOT EXISTS (SELECT 1 FROM daily_reporting WHERE direction_only=1 OR seq <= manual_through)
 )`;
 
 export class Store extends EventEmitter {
@@ -91,13 +91,12 @@ export class Store extends EventEmitter {
   }
 
   setReportingMode(mode) {
-    const directionOnly = mode === 'direction_only' ? 1 : 0;
     this.transaction(() => {
       if (mode === this.reportingMode()) return;
       this.run(`INSERT INTO daily_reporting (id,direction_only,manual_through)
         VALUES (1,?,(SELECT coalesce(max(seq),0) FROM events))
-        ON CONFLICT (id) DO UPDATE SET direction_only=excluded.direction_only,manual_through=excluded.manual_through`, directionOnly);
-      // Reserved notices are still local. Claimed notices may already have reached Antigravity.
+        ON CONFLICT (id) DO UPDATE SET direction_only=excluded.direction_only,manual_through=excluded.manual_through`,
+        Number(mode === 'direction_only'));
       this.run(`UPDATE push_deliveries SET state='skipped' WHERE state IN ('reserved','retry')
         AND event IN (SELECT seq FROM events e WHERE NOT coalesce((${dailyReceiptWakeFilter}), 0))`);
     });

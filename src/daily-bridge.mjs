@@ -9,12 +9,14 @@ import { scriptCommand } from './config.mjs';
 import { DailyWatch } from './daily-watch.mjs';
 import { DesktopDelivery } from './desktop.mjs';
 import { watchNativeFeedback } from './native-feedback.mjs';
-import { agyMessagingTools, BridgeError, directionOnlyCadence, milestoneCadence, milestoneContinuation, tools, validate } from './protocol.mjs';
+import { agyMessagingTools, BridgeError, milestoneCadence, milestoneContinuation, tools, validate } from './protocol.mjs';
 import { dailyReceiptWakeFilter, dailyReplyTarget } from './store.mjs';
 
 const specs = new Map([...tools, ...agyMessagingTools].map(tool => [tool.name, tool.inputSchema]));
 const terminal = new Set(['completed', 'failed', 'interrupted']);
+const nativeTurnTime = turn => Math.max(turn.startedAt ?? -Infinity, turn.completedAt ?? -Infinity);
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const desktopThreadUrl = threadId => `codex://threads/${threadId}`;
 const sourceKinds = ['cli', 'vscode', 'exec', 'appServer', 'subAgent', 'subAgentReview', 'subAgentCompact', 'subAgentThreadSpawn', 'subAgentOther', 'unknown'];
 const clip = value => typeof value === 'string' ? value.slice(0, 10000) : '';
 const actionInput = text => [{ type: 'text', text, text_elements: [] }];
@@ -25,16 +27,22 @@ const cwdKey = directory => {
   return process.platform === 'win32' ? path.toLowerCase() : path;
 };
 const projectKeys = project => [project.name, project.projectId, project.nativeProjectId, ...project.roots].map(matchKey);
+const sameProjectRoots = (saved, native) => saved.length === native.length && saved.every((root, index) => {
+  const target = native[index];
+  if (root === target) return true;
+  try { return realpathSync(root) === realpathSync(target); }
+  catch { return false; }
+});
 const byRecent = (a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
 const activeFirst = (a, b) => Number(b.status === 'active') - Number(a.status === 'active');
 const coordinationIntro = directionOnly => [
   'Antigravity now coordinates requirements and reviews direction for this original Codex chat. Keep your project rules, model, technical ownership and any existing DSH session and listeners.',
-  directionOnly ? directionOnlyCadence : `${milestoneCadence} Combine the last milestone with the final report when they overlap.`,
+  directionOnly
+    ? 'Gemini quota protection is active. Keep routine progress in project notes. Send user-requested replies with replyToRequestId. Mark material course corrections with attention: course_correction, using a decision receipt or agy_send_message. The bridge still delivers watched turn endings. Continue authorized work and keep existing listeners.'
+    : `${milestoneCadence} Combine the last milestone with the final report when they overlap.`,
   `${milestoneContinuation} Continue all previously authorized work without waiting for milestone acknowledgment. When only a real dependency remains, keep the original native wait if available. End the turn only when the full authorized task is complete, the user asks to pause or stop, or a real blocker leaves no useful authorized work or native wait.`,
   'Gemini checks the agreed roadmap and evidence, explains each milestone in plain language for the user, and contacts you about it only for major drift or an evidence-backed improvement to the next step.',
-  directionOnly
-    ? `For a direction issue, pass JSON with kind "decision", attention "course_correction", and a summary to ${scriptCommand('daily.mjs')} feedback --native-output REPORT_ID --stdin, or set the same attention on agy_send_message. Ordinary receipts are available for manual reading.`
-    : `To report explicitly from Windows, send the paragraph via stdin to ${scriptCommand('daily.mjs')} feedback --native-output REPORT_ID --text KIND.`
+  `To report explicitly from Windows, send the paragraph via stdin to ${scriptCommand('daily.mjs')} feedback --native-output REPORT_ID --text KIND.`
 ].join('\n');
 
 export class DailyBridge extends Bridge {
@@ -58,12 +66,13 @@ export class DailyBridge extends Bridge {
   }
 
   pendingThreads() {
-    return this.store.all(`SELECT thread FROM daily_queue WHERE turn IS NULL
+    const pending = this.store.all(`SELECT thread FROM daily_queue WHERE turn IS NULL
       UNION SELECT thread FROM turns WHERE status IN ('inProgress','uncertain')`);
+    return [...new Set([...pending, ...this.agyWatch.followedThreads()].map(row => row.thread))];
   }
 
   restorePending() {
-    for (const { thread } of this.pendingThreads()) this.schedule(thread);
+    for (const thread of this.pendingThreads()) this.schedule(thread);
   }
 
   retryConnection() {
@@ -136,21 +145,26 @@ export class DailyBridge extends Bridge {
   }
 
   async projectCatalog(saved = this.projects()) {
-    const projects = [...saved];
+    const native = new Map();
     let cursor;
     do {
       const result = await this.rpc('project/list', { limit: 100, cursor });
-      projects.push(...result.data.filter(project => !saved.some(entry => entry.nativeProjectId === project.id)).map(project => this.nativeProject(project)));
+      for (const project of result.data) native.set(project.id, this.nativeProject(project));
       cursor = result.nextCursor;
     } while (cursor);
-    return projects;
+    const projects = saved.map(entry => {
+      const mapped = native.get(entry.nativeProjectId);
+      if (!mapped || sameProjectRoots(entry.roots, mapped.roots)) return entry;
+      return { ...entry, nativeProjectId: null, mappedNativeProjectId: mapped.nativeProjectId,
+        nativeRoots: mapped.roots, sidebarStatus: 'root_mismatch' };
+    });
+    const registeredIds = new Set(projects.map(entry => entry.nativeProjectId));
+    return [...projects, ...[...native.values()].filter(entry => !registeredIds.has(entry.nativeProjectId))];
   }
 
-  async resolveProject(selector, saved) {
+  resolveProject(selector, projects) {
     const key = matchKey(selector);
-    const find = projects => projects.filter(project => projectKeys(project).includes(key));
-    const known = find(saved);
-    const matches = known.length ? known : find(await this.projectCatalog(saved));
+    const matches = projects.filter(project => projectKeys(project).includes(key));
     if (matches.length !== 1) {
       throw new BridgeError(matches.length ? 'PROJECT_NAME_AMBIGUOUS' : 'PROJECT_NOT_FOUND',
         matches.length ? 'More than one project matches. Use the exact project ID or directory from codex_list_projects.'
@@ -165,10 +179,17 @@ export class DailyBridge extends Bridge {
       : membership?.projectKind === 'local' ? projects.find(p => p.projectId === membership.projectId) : null;
     const cwdProject = !thread.projectId && !membership && thread.cwd && isAbsolute(thread.cwd) && projectContext?.sidebarStatus === 'native_catalog' &&
       projectContext.roots.some(root => cwdKey(root) === cwdKey(thread.cwd)) ? projectContext : null;
-    return { threadId: thread.id, title: thread.name ?? null, cwd: thread.cwd, status: thread.status?.type,
+    const sidebar = project?.sidebarStatus === 'registered' && {
+      desktopProjectId: project.projectId,
+      sidebarStatus: membership?.projectKind === 'local' && membership.projectId === project.projectId
+        ? 'registered' : 'desktop_catalog_sync'
+    };
+    return { threadId: thread.id, threadUrl: desktopThreadUrl(thread.id), title: thread.name ?? null, cwd: thread.cwd, status: thread.status?.type,
+      ...(thread.status?.activeFlags?.length && { activeFlags: thread.status.activeFlags }),
       workspaceId: project?.workspaceId ?? cwdProject?.workspaceId ?? thread.projectId ?? null,
       projectId: project?.projectId ?? cwdProject?.projectId ?? null,
-      nativeProjectId: thread.projectId ?? project?.nativeProjectId ?? null, archived: /[/\\]archived_sessions[/\\]/.test(thread.path ?? '') };
+      nativeProjectId: thread.projectId ?? project?.nativeProjectId ?? null, ...sidebar,
+      archived: /[/\\]archived_sessions[/\\]/.test(thread.path ?? '') };
   }
 
   async nativeThread(threadId) {
@@ -201,6 +222,7 @@ export class DailyBridge extends Bridge {
       this.agyWatch.route(threadId, activeTurnId, conversationId);
       this.recordTurn(threadId, activeTurnId, 'inProgress');
       this.agyWatch.expect(conversationId, threadId, after);
+      this.agyWatch.follow(threadId, conversationId);
       this.schedule(threadId);
     }
     return { thread, activeTurnId, after, observation: activeTurnId ? 'current_turn' : 'no_current_turn' };
@@ -223,8 +245,14 @@ export class DailyBridge extends Bridge {
 
   onEvent(method, args) {
     const threadId = args?.threadId;
+    const turn = args?.turn;
+    if (threadId && turn?.id && (method === 'turn/started' || (method === 'turn/completed' && terminal.has(turn.status)))) {
+      const followed = this.agyWatch.followers(threadId);
+      for (const { conversation } of followed) this.agyWatch.route(threadId, turn.id, conversation);
+      if (followed.length) this.recordTurn(threadId, turn.id, 'inProgress');
+    }
     if (threadId && ['thread/status/changed', 'thread/queue/changed', 'turn/started', 'turn/completed'].includes(method) &&
-      this.hasPendingWork(threadId)) {
+      (this.hasPendingWork(threadId) || this.agyWatch.followers(threadId).length)) {
       if (method === 'turn/completed' && args.turn?.id && terminal.has(args.turn.status)) {
         const ends = this.nativeEnds.get(threadId) ?? new Map();
         ends.set(args.turn.id, args.turn);
@@ -271,7 +299,8 @@ export class DailyBridge extends Bridge {
     if (threadId && turnId && itemId && method.endsWith('/requestApproval') &&
       this.store.get('SELECT 1 FROM daily_routes WHERE thread=? AND turn=?', threadId, turnId)) {
       this.store.event(threadId, turnId, `approval:${itemId}`, 'blocker', {
-        summary: 'Codex 原会话收到了审批请求。请在 Codex 桌面原会话处理。', activeReport: false, method
+        summary: `Codex 原会话收到了审批请求。请在桌面打开 ${desktopThreadUrl(threadId)} 处理。`,
+        threadUrl: desktopThreadUrl(threadId), activeReport: false, method
       });
     }
     return undefined;
@@ -281,13 +310,14 @@ export class DailyBridge extends Bridge {
     const queued = this.store.all('SELECT * FROM daily_queue WHERE thread=? AND turn IS NULL', threadId);
     const tracked = new Set(this.store.all("SELECT id FROM turns WHERE thread=? AND status IN ('inProgress','uncertain')", threadId)
       .map(row => row.id));
-    if (!queued.length && !tracked.size) {
+    const followers = this.agyWatch.followers(threadId);
+    if (!queued.length && !tracked.size && !followers.length) {
       this.nativeEnds.delete(threadId);
       this.feedbackWatches.get(threadId)?.close();
       this.feedbackWatches.delete(threadId);
       return;
     }
-    const { data } = await this.history(threadId, { limit: 20 });
+    const { data } = await this.historySince(threadId, followers);
     if (this.closed) return;
     for (const turn of data) {
       const inputs = (turn.items ?? []).filter(item => item.type === 'userMessage');
@@ -297,12 +327,35 @@ export class DailyBridge extends Bridge {
           this.store.run('UPDATE daily_queue SET turn=? WHERE id=? AND turn IS NULL', turn.id, request.id);
           this.agyWatch.route(threadId, turn.id, request.conversation);
           this.recordTurn(threadId, turn.id, 'inProgress');
+          if (this.agyWatch.check(request.conversation, threadId)) this.agyWatch.follow(threadId, request.conversation);
         });
         tracked.add(turn.id);
         this.store.emit('daily-dispatch', request.id);
         this.store.emit('event', threadId);
       }
     }
+    const latest = data[0];
+    let nativeStatus;
+    if (latest?.status === 'inProgress' && this.agyWatch.followers(threadId).some(({ conversation }) =>
+      !this.store.get('SELECT 1 FROM daily_routes WHERE thread=? AND turn=? AND conversation=?', threadId, latest.id, conversation))) {
+      nativeStatus = (await this.nativeThread(threadId)).status.type;
+    }
+    if (this.closed) return;
+    const currentFollowers = this.agyWatch.followers(threadId);
+    for (const turn of [...data].reverse()) {
+      const isLive = turn === latest && nativeStatus === 'active';
+      const isConfirmedEnd = turn.status === 'completed' || turn.status === 'failed' ||
+        (turn.status === 'interrupted' && turn.completedAt != null);
+      if (!isLive && !isConfirmedEnd) continue;
+      for (const { conversation, through } of currentFollowers) {
+        if (isLive || nativeTurnTime(turn) >= through) {
+          this.agyWatch.route(threadId, turn.id, conversation);
+          this.recordTurn(threadId, turn.id, 'inProgress');
+          tracked.add(turn.id);
+        }
+      }
+    }
+    if (!tracked.size) return;
     const watcher = await this.followNativeFeedback(threadId);
     await watcher?.refresh();
     if (this.closed) return;
@@ -315,9 +368,9 @@ export class DailyBridge extends Bridge {
     let confirmedInterruptions;
     // Persisted history can show an unfinished live turn as interrupted during startup.
     // Wait for native events while the chat is active, then read history again after it settles.
-    if ([...knownTurns.values()].some(turn => tracked.has(turn.id) && turn.status === 'interrupted' && !ended?.has(turn.id))) {
-      const { status } = await this.nativeThread(threadId);
-      if (status.type !== 'active') {
+    if ([...knownTurns.values()].some(turn => tracked.has(turn.id) && turn.status === 'interrupted' && turn.completedAt == null && !ended?.has(turn.id))) {
+      nativeStatus ??= (await this.nativeThread(threadId)).status.type;
+      if (nativeStatus !== 'active') {
         const latest = await this.history(threadId, { limit: 20 });
         confirmedInterruptions = new Map(latest.data.map(turn => [turn.id, turn]));
       }
@@ -326,7 +379,8 @@ export class DailyBridge extends Bridge {
     for (const recorded of knownTurns.values()) {
       if (!tracked.has(recorded.id) || !this.hasRoute(threadId, recorded.id)) continue;
       const nativeEndObserved = !!ended?.has(recorded.id);
-      const turn = recorded.status === 'interrupted' && !nativeEndObserved ? confirmedInterruptions?.get(recorded.id) : recorded;
+      const turn = recorded.status === 'interrupted' && recorded.completedAt == null && !nativeEndObserved
+        ? confirmedInterruptions?.get(recorded.id) : recorded;
       if (!turn) continue;
       if (terminal.has(turn.status)) {
         this.store.run("UPDATE turns SET status='uncertain' WHERE thread=? AND id=? AND status='inProgress'", threadId, turn.id);
@@ -336,11 +390,61 @@ export class DailyBridge extends Bridge {
         for (const item of turn.items ?? []) this.captureNativeFeedback(threadId, turn.id, item, true);
       }
     }
+    if (latest && Number.isFinite(nativeTurnTime(latest))) {
+      for (const { conversation, through } of currentFollowers) this.agyWatch.advance(threadId, conversation, through, nativeTurnTime(latest));
+    }
     if (watcher && !this.hasPendingWork(threadId)) {
       watcher.close();
       this.feedbackWatches.delete(threadId);
     }
     if (!this.hasPendingWork(threadId)) this.nativeEnds.delete(threadId);
+  }
+
+  async historySince(threadId, followers) {
+    const from = Math.min(...followers.map(row => row.through));
+    const data = [];
+    let cursor;
+    do {
+      const page = await this.history(threadId, { limit: 20, cursor });
+      data.push(...page.data);
+      cursor = page.nextCursor;
+      if (!followers.length || page.data.some(turn => Number.isFinite(nativeTurnTime(turn)) && nativeTurnTime(turn) < from)) break;
+    } while (cursor && !this.closed);
+    return { data };
+  }
+
+  async inboxThread(threadId, cached) {
+    try {
+      const native = await this.nativeThread(threadId);
+      const { data } = await this.rpc('thread/turns/list', { threadId, limit: 1, itemsView: 'summary', sortDirection: 'desc' });
+      const thread = this.summarize(native);
+      const latest = data[0];
+      return { ...cached, ...thread, workspaceId: thread.workspaceId ?? cached.workspaceId, statusSource: 'native',
+        activeTurnId: thread.status === 'active' && latest?.status === 'inProgress' ? latest.id : null,
+        lastTurn: latest ? { id: latest.id, status: latest.status } : null };
+    } catch {
+      return { ...cached, statusSource: 'cached' };
+    }
+  }
+
+  async recoverTurnReceipt(threadId, turnId) {
+    const key = `closed:${turnId}`;
+    const existing = this.store.get('SELECT seq FROM events WHERE thread=? AND key=?', threadId, key);
+    if (existing) return existing.seq;
+    let cursor;
+    do {
+      const page = await this.history(threadId, { limit: 20, cursor });
+      const turn = page.data.find(entry => entry.id === turnId);
+      if (turn) {
+        if (!terminal.has(turn.status) || (turn.status === 'interrupted' && turn.completedAt == null && !turn.error)) {
+          throw new BridgeError('TURN_END_UNCONFIRMED', 'The native history does not confirm this turn ended.');
+        }
+        this.complete(threadId, turn, true, false, true);
+        return this.store.get('SELECT seq FROM events WHERE thread=? AND key=?', threadId, key).seq;
+      }
+      cursor = page.nextCursor;
+    } while (cursor && !this.closed);
+    throw new BridgeError('TURN_NOT_FOUND', 'The native history does not contain this exact turn in the selected thread.');
   }
 
   async sendDailyMessage(args) {
@@ -369,7 +473,7 @@ export class DailyBridge extends Bridge {
       : '';
     const decision = decisionEventId ? `\nCoordinator reply to decision #${decisionEventId}. Apply the existing task authorization.` : '';
     const report = expectReport
-      ? `The user explicitly requested a reply for ${JSON.stringify(requestId)}. When ready, send a single JSON receipt with kind, summary, and replyToRequestId set to that exact ID via ${scriptCommand('daily.mjs')} feedback --native-output REPORT_ID --stdin. It goes to the requesting Antigravity chat even in direction-only mode. Continue the authorized task after reporting.`
+      ? `The user explicitly requested a reply for ${JSON.stringify(requestId)}. When ready, send a single JSON receipt with kind, summary, and replyToRequestId set to that exact ID via ${scriptCommand('daily.mjs')} feedback --native-output REPORT_ID --stdin. It goes to the requesting Antigravity chat. Continue the authorized task after reporting.`
       : '';
     const input = actionInput([
       marker && `${marker}\n${coordinationIntro(this.store.reportingMode() === 'direction_only')}${decision}`,
@@ -393,6 +497,7 @@ export class DailyBridge extends Bridge {
           this.store.run('UPDATE daily_queue SET turn=? WHERE id=?', turnId, requestId);
           this.agyWatch.route(threadId, turnId, conversationId);
           this.recordTurn(threadId, turnId, 'inProgress');
+          this.agyWatch.follow(threadId, conversationId);
         });
         this.store.emit('daily-dispatch', requestId);
         if (expectReport) this.store.emit('event', threadId);
@@ -416,9 +521,9 @@ export class DailyBridge extends Bridge {
 
   async listChats(args) {
     const state = this.desktopState();
-    const projects = this.projects(state);
-    const project = args.workspaceId ? await this.resolveProject(args.workspaceId, projects) : null;
-    if (project?.sidebarStatus === 'native_catalog') projects.push(project);
+    const saved = this.projects(state);
+    const projects = args.workspaceId ? await this.projectCatalog(saved) : saved;
+    const project = args.workspaceId ? this.resolveProject(args.workspaceId, projects) : null;
     if (args.activeOnly) return this.listActiveChats(args, state, projects, project);
     if (project) return this.listProjectChats(args, state, projects, project);
     const limit = args.limit ?? 25;
@@ -597,16 +702,33 @@ export class DailyBridge extends Bridge {
         return super.invoke(name, args, signal);
       case 'codex_recover_thread':
         this.thread(threadId);
+        if (args.turnId) return { eventId: await this.recoverTurnReceipt(threadId, args.turnId), threadId, turnId: args.turnId, replayed: false };
         await this.reconcileDaily(threadId);
         return { thread: this.receiptThread(threadId), pendingRequests: this.store.all('SELECT id AS requestId,queue_id AS queueId FROM daily_queue WHERE thread=? AND turn IS NULL', threadId), replayed: false };
+      case 'codex_pause_receipt_watch': {
+        const result = await super.invoke(name, args, signal);
+        this.agyWatch.unfollowIfDisabled(threadId, conversationId);
+        return result;
+      }
       case 'codex_bind_desktop':
         this.agyWatch.check(conversationId, threadId);
         if (args.enabled && this.agyWatch.active.has(`${conversationId}/${threadId}`)) throw new BridgeError('AGY_WAIT_ALREADY_ACTIVE', 'Close this conversation’s background wait before enabling Sidecar notices.');
         this.thread(threadId);
-        return this.action(name, args, () => this.desktop.bind(args));
-      case 'codex_inbox':
-        if (!threadId && !args.eventId) return { threads: this.store.all('SELECT * FROM threads ORDER BY rowid DESC LIMIT 50').map(row => this.describe(row)) };
-        return super.invoke(name, args, signal);
+        return this.action(name, args, () => {
+          const result = this.desktop.bind(args);
+          if (args.enabled) {
+            this.agyWatch.follow(threadId, conversationId);
+            this.schedule(threadId);
+          } else this.agyWatch.unfollowIfDisabled(threadId, conversationId);
+          return result;
+        });
+      case 'codex_inbox': {
+        if (!threadId && !args.eventId) return { threads: this.store.all('SELECT * FROM threads ORDER BY rowid DESC LIMIT 50')
+          .map(row => ({ ...this.describe(row), statusSource: 'cached' })) };
+        const result = await super.invoke(name, args, signal);
+        const thread = args.eventId ? { ...result.thread, statusSource: 'cached' } : await this.inboxThread(threadId, result.thread);
+        return { ...result, thread };
+      }
       case 'codex_create_thread': return this.action(name, args, () => this.createDaily(args));
       case 'codex_rename_thread': return this.action(name, args, async () => {
         await this.nativeThread(threadId);
@@ -641,7 +763,7 @@ export class DailyBridge extends Bridge {
         if (args.cwd && !isAbsolute(args.cwd)) throw new BridgeError('PROJECT_PATH_INVALID', 'Specify an existing absolute folder path.');
         const cwd = args.cwd ? realpathSync(args.cwd) : this.workspaceCreate(args.name).workspace.cwd;
         if (!statSync(cwd).isDirectory()) throw new BridgeError('PROJECT_PATH_INVALID', 'The Codex project path must be a folder.');
-        const existing = this.projects().find(p => p.roots.length === 1 && p.cwd?.toLowerCase() === cwd.toLowerCase());
+        const existing = (await this.projectCatalog()).find(p => p.roots.length === 1 && sameProjectRoots(p.roots, [cwd]));
         if (existing) return { workspace: existing, created: false, readyToDispatch: !!existing.nativeProjectId };
         const { project } = await this.rpc('project/create', { name: args.name, roots: [{ path: cwd }], idempotencyKey: args.requestId });
         const workspace = this.projects().find(p => p.nativeProjectId === project.id) ?? this.nativeProject(project);
@@ -652,17 +774,31 @@ export class DailyBridge extends Bridge {
     }
   }
 
-  async createDaily(args) {
-    if (args.prompt || args.conversationId) this.agyWatch.check(args.conversationId);
+  async startDailyThread(args) {
     const saved = this.projects().find(p => p.workspaceId === args.workspaceId || p.nativeProjectId === args.workspaceId);
     if (saved && !saved.nativeProjectId) throw new BridgeError('DESKTOP_PROJECT_REQUIRED', 'The desktop project does not have a known native ID.');
     const { project: native } = await this.rpc('project/read', { projectId: saved?.nativeProjectId ?? args.workspaceId });
     const project = saved ?? this.nativeProject(native);
-    if (native.roots.length !== 1 || project.roots.length !== 1 || realpathSync(native.roots[0].path) !== realpathSync(project.cwd)) {
-      throw new BridgeError('DESKTOP_PROJECT_ROOT_MISMATCH', 'The saved sidebar and native roots differ. Existing chats remain addressable by their original IDs.');
+    const nativeRoots = native.roots.map(root => root.path);
+    if (nativeRoots.length !== 1 || project.roots.length !== 1 || !sameProjectRoots(project.roots, nativeRoots)) {
+      throw new BridgeError('DESKTOP_PROJECT_ROOT_MISMATCH',
+        `Sidebar roots: ${project.roots.join(', ')}. Native roots: ${nativeRoots.join(', ')}. No chat was created. Align the desktop project before retrying with the same request ID and arguments.`);
     }
     const model = await this.selectModel(args.model ?? 'gpt-6.2-sol', args.effort);
     const { thread } = await this.rpc('thread/start', { cwd: project.cwd, projectId: project.nativeProjectId, model });
+    return { thread, project, model };
+  }
+
+  async createDaily(args) {
+    if (args.prompt || args.conversationId) this.agyWatch.check(args.conversationId);
+    const { thread, project, model } = await this.startDailyThread(args).catch(error => {
+      // Only reset before a native chat could have been created. The rest of the
+      // operation must keep the request reserved if a chat already exists.
+      if (error instanceof NativeRequestNotSentError || error.code === 'DESKTOP_PROJECT_ROOT_MISMATCH') {
+        this.store.run("UPDATE actions SET state = 'unsent' WHERE id = ?", args.requestId);
+      }
+      throw error;
+    });
     if (thread.projectId !== project.nativeProjectId || realpathSync(thread.cwd) !== realpathSync(project.cwd)) {
       throw new BridgeError('DESKTOP_TARGET_UNVERIFIED', 'The created Codex chat did not confirm the requested project and directory.');
     }

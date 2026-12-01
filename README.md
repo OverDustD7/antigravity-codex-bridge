@@ -62,9 +62,11 @@ This plugin can read, send to, and manage local Codex chats available to your de
 
 The bridge delivers one receipt when each watched Codex turn ends, including turns that already sent a progress report. Antigravity checks the original task before it sends more work. If the task is complete, it summarizes the result and stops that watch. When you explicitly ask for a reply during a turn, Antigravity can set `expectReport: true` and the response goes to the requesting chat.
 
+On Windows, when Antigravity leaves a Codex wait running in the background, the bridge shows a short preview of the latest visible Antigravity reply in Notification Center. Windows notification settings apply to these previews.
+
 ### Optional quota-saving mode
 
-Open PowerShell in the extracted v0.2.1 folder or the source repository root. Run the first command to enable quota saving, the second to check the setting, and the third to return to normal delivery. New installations start in normal mode. The setting applies to the local daily bridge and persists across restarts.
+Open PowerShell in the extracted folder or the source repository root. Run the first command to enable quota saving, the second to check the setting, and the third to return to normal delivery. New installations start in normal mode. The setting applies to the local daily bridge and persists across restarts.
 
 ```powershell
 '{"mode":"direction_only"}' | node .\src\daily.mjs control bridge_reporting_mode --stdin
@@ -106,6 +108,9 @@ If you registered the optional Codex MCP server, remove it with `codex mcp remov
 - If `codex.exe` cannot be found, make the official CLI executable available on `PATH` or set `BRIDGE_CODEX_EXE` to its absolute path before launching from PowerShell.
 - If a wait reports a connection error, keep its `nextCursor` and check `codex_inbox` before resending. Follow the session hook's fallback command if the MCP tools are temporarily unavailable.
 - If a send returns `CODEX_MESSAGE_NOT_SENT`, retry with the same request ID and arguments after Codex reconnects. For `REQUEST_IN_FLIGHT_OR_UNCERTAIN`, check the original chat for delivery evidence before taking further action.
+- If a project shows `root_mismatch`, compare the saved sidebar root with the native project root before retrying. Fix the project mapping before retrying with the original request ID and arguments.
+- If a new chat shows `desktop_catalog_sync`, its sidebar assignment is pending confirmation. Open its original conversation from the returned `threadUrl` to review any pending Codex approval. The bridge uses the native App Server permission defaults for new chats.
+- If Codex's integrated browser reports that a tab belongs to another task, the browser remains under the desktop client's ownership controls. [Codex browser issue](https://github.com/openai/codex/issues/64115)
 - Local checks used Node.js 24.20.0, Antigravity CLI 1.5.16, and Codex App Server from CLI `0.171.0-alpha.13`. The isolated setup used the installer and local test data. Full desktop installation in a fresh Windows account remains unverified.
 
 ## Feedback

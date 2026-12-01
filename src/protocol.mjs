@@ -37,11 +37,12 @@ export const milestoneContinuation = 'Milestone reporting is an additional progr
 export const milestoneCadence = [
   'Each progress message can wake Gemini, including direct messages. Combine nearby steps and short stages in project notes, even when each passes its own technical acceptance.',
   'Send one consolidated milestone at an agreed larger roadmap checkpoint. During a long stage, check in early only if waiting would delay a useful course correction. Bundle consecutive findings that support the same project goal or writing argument.',
-  'For multi-day work on a limited Gemini budget, one or two routine updates per active day is a guide, not a quota, timer, or cap. Send blockers that need coordination, major decisions, writing handoffs, and final delivery when they arise.',
+  'Use one or two consolidated updates per active day as the regular cadence for each Codex chat. Count direct messages and milestone receipts together. Send one when it covers the day’s substantive progress and use a second for a distinct checkpoint worth reviewing. Keep routine details in project notes and skip updates with no substantive change.',
+  'Send blockers that need coordination, major decisions, timely course corrections, writing handoffs, requested replies, and final delivery when they arise.',
   'Include the result, key evidence, and next step.'
 ].join(' ');
 export const agyMessageUse = `Use direct messaging for independent coordination. Apply the shared reporting cadence to any progress update sent here. ${milestoneCadence}`;
-export const directionOnlyCadence = 'The user has enabled direction-only reporting to conserve Gemini quota. Keep unsolicited routine progress in project notes. Reply to explicit report requests with their replyToRequestId. For material drift that needs timely coordination, send one concise message marked course_correction with the roadmap point, evidence, and proposed correction. The bridge sends a receipt whenever a watched Codex turn ends. Continue authorized work and keep existing listeners.';
+export const antigravityCadence = '例行进度按原 Codex 会话的实际推进日合并为 1–2 次同步。普通消息和阶段回执合并计入。无实质进展时留在项目记录，收到汇报后一次说清结果和下一步。';
 export const milestoneReview = '请用人话给用户讲清结果、关键证据、影响和下一步。用已确认的路线图核对本阶段目标、验收条件及关键约束。已读且未变的段落可沿用。只在方向重大偏移或证据支持更好的下一步时联系原 Codex 聊天。Codex 继续执行，无需阶段确认。';
 
 export const feedbackTool = {
@@ -88,7 +89,7 @@ export const tools = [
   tool('codex_read_final', 'Read a previously received native final message in pages by its exact turn ID.', { threadId, turnId: id, offset: cursor }, ['threadId', 'turnId']),
   tool('codex_list_models', 'List model slugs, effort options and pagination from the official Codex host.', { cursor: id, limit: page }),
   tool('codex_usage_limits', 'Read Codex quota windows once from the account API, omitting account identity and payment information. Use only when relevant to a user or routing decision.'),
-  change('codex_create_thread', 'Create a Codex chat, optionally starting its first turn. Set purpose to coordination when Antigravity will guide work or own milestone acceptance.', { workspaceId: id, title: id, prompt, conversationId: id, purpose, ...optionalModel }, ['workspaceId', 'title']),
+  change('codex_create_thread', 'Create a Codex chat, optionally starting its first turn. Set purpose to coordination when Antigravity will guide work or own milestone acceptance. In the daily connector, desktop_catalog_sync means the native project was confirmed and the desktop sidebar assignment has not been confirmed. Use threadUrl to open the original chat, including for any desktop approval.', { workspaceId: id, title: id, prompt, conversationId: id, purpose, ...optionalModel }, ['workspaceId', 'title']),
   change('codex_fork_thread', 'Create an independent chat with the managed source chat history. Use for distinctly authorized work. Starts no model turn.', { threadId, title: id }, ['threadId', 'title']),
   change('codex_set_model', 'Set model and optional reasoning effort for later turns in this exact chat. The running turn retains its current settings.', { threadId, model: id, effort }, ['threadId', 'model']),
   change('codex_send_message', 'Send to the exact Codex chat by ID. Ordinary messages default to unchanged text. Set purpose to coordination when guiding work. In daily mode set expectReport when the user explicitly requests a report or reply. Set after_turn only to wait for the current turn.', {
@@ -97,7 +98,7 @@ export const tools = [
   change('codex_rename_thread', 'Rename a managed chat.', { threadId, title: id }, ['threadId', 'title']),
   change('codex_archive_thread', 'Archive or restore a managed chat. Active or uncertain turns must be resolved first.', { threadId, archived: flag }, ['threadId', 'archived']),
   change('codex_interrupt_turn', 'Interrupt a specific active turn in a managed chat when expressly requested. A native completion event supplies the final status.', { threadId, turnId: id }, ['threadId', 'turnId']),
-  tool('codex_recover_thread', 'Reconcile a disconnected or uncertain managed chat against official persisted history once. Never replays a send.', { threadId }, ['threadId']),
+  tool('codex_recover_thread', 'Reconcile a disconnected or uncertain managed chat against official persisted history once. In daily mode, supply an exact turnId to recover its confirmed end into the inbox silently. Never replays a send.', { threadId, turnId: id }, ['threadId']),
   tool('codex_wait', 'Open one background event wait after dispatch. Provide the Antigravity conversationId from the project hook to register a resumable single-chat watch. After completion continue from nextCursor.', { threadIds, after: cursor, conversationId: id }, ['threadIds']),
   tool('codex_pause_receipt_watch', 'Pause the original conversation’s background watch and Sidecar notices when the user ends coordination. Retains the receipt history.', { threadId, conversationId: id }, ['threadId', 'conversationId']),
   tool('codex_wait_dispatch', 'Wait for a queued request to receive its authoritative desktop dispatch receipt. Use the original request ID. Only accepted receipts identify a verified project chat.', { requestId }, ['requestId']),

@@ -262,9 +262,10 @@ export class Bridge {
     if (prior) {
       if (prior.hash !== hash) throw new BridgeError('REQUEST_ID_REUSED', 'This request ID already belongs to another action or arguments.');
       if (prior.state === 'finished') return { ...JSON.parse(prior.result), replayed: true };
-      if (this.executingActions.has(args.requestId) || !isUndispatched?.()) {
+      if (this.executingActions.has(args.requestId) || (prior.state !== 'unsent' && !isUndispatched?.())) {
         throw new BridgeError('REQUEST_IN_FLIGHT_OR_UNCERTAIN', 'The original action is pending or its delivery is uncertain. The bridge will not dispatch it twice.');
       }
+      if (prior.state === 'unsent') this.store.run("UPDATE actions SET state = 'started' WHERE id = ?", args.requestId);
     } else {
       this.store.run("INSERT INTO actions (id, hash, state) VALUES (?, ?, 'started')", args.requestId, hash);
     }
@@ -276,7 +277,7 @@ export class Bridge {
     } catch (error) {
       if (error instanceof BridgeError || error instanceof NativeError) {
         const result = { ok: false, requestId: args.requestId, code: error.code, message: error.message };
-        this.store.run("UPDATE actions SET state = 'finished', result = ? WHERE id = ?", JSON.stringify(result), args.requestId);
+        this.store.run("UPDATE actions SET state = 'finished', result = ? WHERE id = ? AND state <> 'unsent'", JSON.stringify(result), args.requestId);
       } else if (isUndispatched?.()) {
         throw new BridgeError('CODEX_MESSAGE_NOT_SENT', `${error.message} No message was dispatched. Retry with the same request ID and arguments.`);
       }
@@ -557,12 +558,12 @@ export class Bridge {
     }
   }
 
-  complete(threadId, turn, recovered = false, nativeEndObserved = false) {
+  complete(threadId, turn, recovered = false, nativeEndObserved = false, manualOnly = false) {
     if (!finalPhases.has(turn.status)) return;
     this.store.transaction(() => {
       const row = this.store.get('SELECT * FROM turns WHERE thread = ? AND id = ?', threadId, turn.id);
-      if (row && finalPhases.has(row.status)) return;
-      if (recovered && row?.status === 'uncertain') {
+      if (row && finalPhases.has(row.status) && !manualOnly) return;
+      if (recovered && row?.status === 'uncertain' && !manualOnly) {
         for (const item of turn.items ?? []) this.captureNativeFeedback(threadId, turn.id, item, true);
       }
       this.recordTurn(threadId, turn.id, turn.status);
@@ -579,10 +580,10 @@ export class Bridge {
           : 'Codex 本回合未正常完成。请按原任务核对是否需要接续。';
         this.store.event(threadId, turn.id, `closed:${turn.id}`, kind, {
           source: 'codex_native_turn', activeReport, status: turn.status, finalOutput: shorten(text),
-          notice,
+          notice: manualOnly ? '已从原生记录补收此回合结束的证据。' : notice,
           ...(this.alwaysReportTurnEnd ? { dailyTurnEnd: true } : {}),
           ...(turn.error ? { error: shorten(turn.error.message, 1000) } : {}), ...(recovered ? { recovered } : {}),
-          ...(offlineInterruption ? { silent: true } : {})
+          ...(offlineInterruption || manualOnly ? { silent: true } : {})
         });
       }
     });

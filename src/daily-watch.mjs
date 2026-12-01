@@ -1,6 +1,9 @@
 import { BridgeError } from './protocol.mjs';
 import { dailyReceiptWakeFilter, dailyReplyTarget } from './store.mjs';
 
+const enabledFollow = `(EXISTS (SELECT 1 FROM daily_watches w WHERE w.thread=o.thread AND w.conversation=o.conversation AND w.enabled=1)
+  OR EXISTS (SELECT 1 FROM push_targets p WHERE p.thread=o.thread AND p.conversation=o.conversation AND p.enabled=1))`;
+
 export class DailyWatch {
   constructor(store) {
     this.store = store;
@@ -18,6 +21,18 @@ export class DailyWatch {
         path TEXT NOT NULL, returned INTEGER NOT NULL DEFAULT 0
       );
     `);
+    // Existing registrations have no trustworthy historical boundary. Start their
+    // automatic reconciliation at activation and attach to any native live turn.
+    if (!store.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_followers'")) {
+      store.transaction(() => store.db.exec(`
+        CREATE TABLE daily_followers (
+          thread TEXT NOT NULL, conversation TEXT NOT NULL, through REAL NOT NULL,
+          PRIMARY KEY (thread,conversation)
+        );
+        INSERT INTO daily_followers SELECT thread,conversation,unixepoch('subsec') FROM daily_watches WHERE enabled=1
+          UNION SELECT thread,conversation,unixepoch('subsec') FROM push_targets WHERE enabled=1;
+      `));
+    }
   }
 
   listeners() {
@@ -28,14 +43,36 @@ export class DailyWatch {
   }
 
   check(conversationId, threadId) {
-    if (!this.store.get('SELECT 1 FROM desktop_sessions WHERE id=?', conversationId)) {
+    if (!conversationId || !this.store.get('SELECT 1 FROM desktop_sessions WHERE id=?', conversationId)) {
       throw new BridgeError('DESKTOP_SESSION_UNREGISTERED', 'Use the current Antigravity conversation ID supplied by the daily plugin.');
     }
+    if (!threadId) return null;
     return this.store.get('SELECT cursor FROM daily_watches WHERE conversation=? AND thread=?', conversationId, threadId);
   }
 
   route(threadId, turnId, conversationId) {
     this.store.run('INSERT OR IGNORE INTO daily_routes VALUES (?,?,?)', threadId, turnId, conversationId);
+  }
+
+  follow(threadId, conversationId) {
+    this.store.run("INSERT OR IGNORE INTO daily_followers VALUES (?,?,unixepoch('subsec'))", threadId, conversationId);
+  }
+
+  unfollowIfDisabled(threadId, conversationId) {
+    this.store.run(`DELETE FROM daily_followers AS o WHERE thread=? AND conversation=? AND NOT ${enabledFollow}`, threadId, conversationId);
+  }
+
+  followers(threadId) {
+    return this.store.all(`SELECT conversation,through FROM daily_followers o WHERE thread=? AND ${enabledFollow}`, threadId);
+  }
+
+  followedThreads() {
+    return this.store.all(`SELECT DISTINCT thread FROM daily_followers o WHERE ${enabledFollow}`);
+  }
+
+  advance(threadId, conversationId, after, through) {
+    this.store.run('UPDATE daily_followers SET through=? WHERE thread=? AND conversation=? AND through=?',
+      Math.max(after, through), threadId, conversationId, after);
   }
 
   expect(conversationId, threadId, cursor) {
@@ -72,6 +109,7 @@ export class DailyWatch {
       throw new BridgeError('AGY_WAIT_ALREADY_ACTIVE', 'This conversation already has a receipt delivery path for the selected chat.');
     }
     this.expect(conversationId, threadId, cursor);
+    this.follow(threadId, conversationId);
     this.store.run('UPDATE daily_watches SET cursor=? WHERE conversation=? AND thread=?', cursor, conversationId, threadId);
     const controller = new AbortController();
     this.active.set(key, controller);
