@@ -2,7 +2,9 @@
 
 [English](README.md) | 简体中文
 
-在 Antigravity 里查找本机已有的 Codex 桌面会话，直接派工、追问和收回执。这个预览版面向 Windows，沿用两个官方客户端的登录和聊天记录。
+[![Windows Preview v0.3.0](https://img.shields.io/badge/Windows%20Preview-v0.3.0-blue?style=flat)](https://github.com/OverDustD7/antigravity-codex-bridge/releases/tag/v0.3.0) [![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-339933?style=flat)](#环境要求) [![MIT License](https://img.shields.io/badge/License-MIT-yellow?style=flat)](LICENSE)
+
+在 Antigravity 与现有 Codex 桌面聊天之间双向派工、交流和接收回执。Windows 预览版在本机运行，并沿用两个客户端的登录会话。
 
 ## 项目状态与支持范围
 
@@ -75,6 +77,10 @@ node .\src\daily.mjs control bridge_reporting_mode
 ```
 
 省额度模式把例行更新留在收件箱，回合结束、明确索要的答复和标记过的路线纠偏仍投递到原会话。恢复常规模式后，新产生的例行更新照常投递。
+
+### 回执投递开关
+
+运行 `node ./src/daily.mjs control bridge_features` 查看本机开关。将需修改的 JSON 字段通过 `--stdin` 传给同一命令。`routine_reports`、`turn_end_reports` 和 `turn_interruption_reports` 可独立设置。`routine_report_threads` 与 `turn_end_report_threads` 接受 Codex 线程 ID 数组。明确索要的回执由 `requested_reports` 控制。若桥未收到对应主动回执，完成时可将原生最终答复交给请求方。后续派工可原样复制等待结果中的 Antigravity 会话 ID。
 
 ### 可选的闲置会话推送
 

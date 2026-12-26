@@ -2,7 +2,9 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Find, coordinate, and receive replies from existing Codex desktop chats in Antigravity. This Windows preview runs on your machine and uses your existing desktop sessions.
+[![Windows Preview v0.3.0](https://img.shields.io/badge/Windows%20Preview-v0.3.0-blue?style=flat)](https://github.com/OverDustD7/antigravity-codex-bridge/releases/tag/v0.3.0) [![Node.js 24+](https://img.shields.io/badge/Node.js-24%2B-339933?style=flat)](#requirements) [![MIT License](https://img.shields.io/badge/License-MIT-yellow?style=flat)](LICENSE)
+
+Coordinate work and exchange messages and receipts in both directions between Antigravity and existing Codex desktop chats. The Windows preview runs locally and uses your existing desktop sessions.
 
 ## Status and supported setup
 
@@ -75,6 +77,10 @@ node .\src\daily.mjs control bridge_reporting_mode
 ```
 
 In quota-saving mode, routine updates remain in the inbox for manual reading. Watched turn endings, replies you explicitly requested, and marked course corrections still reach their original chats. Re-enabling routine delivery applies to new updates.
+
+### Receipt delivery settings
+
+Run `node ./src/daily.mjs control bridge_features` to inspect local settings. Pass a JSON object with `--stdin` to update individual settings. Set `routine_reports`, `turn_end_reports`, and `turn_interruption_reports` independently. Use `routine_report_threads` and `turn_end_report_threads` for exceptions by Codex thread ID. `requested_reports` controls requested replies, including delivery of the final answer to the requester if no matching report was received. Copy the full Antigravity conversation ID shown in the wait result when sending a follow-up.
 
 ### Optional delivery to idle chats
 

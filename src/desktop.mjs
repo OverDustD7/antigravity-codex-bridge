@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { root } from './config.mjs';
 import { BridgeError } from './protocol.mjs';
-import { dailyReceiptWakeFilter, dailyReplyTarget, receiptWakeFilter } from './store.mjs';
+import { dailyReceiptWakeFor, dailyReplyTarget, receiptWakeFilter } from './store.mjs';
 
 const conversationPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
@@ -19,7 +19,7 @@ export class DesktopDelivery {
   constructor(store, globalSessions = false) { this.store = store; this.globalSessions = globalSessions; this.waiters = 0; }
 
   listeners() {
-    return this.waiters ? this.store.all(`SELECT conversation AS conversationId,thread AS threadId,'sidecar' AS path
+    return this.waiters && this.store.featureEnabled('desktop_sidecar') ? this.store.all(`SELECT conversation AS conversationId,thread AS threadId,'sidecar' AS path
       FROM push_targets WHERE enabled=1 ORDER BY conversation,thread`) : [];
   }
 
@@ -78,10 +78,11 @@ export class DesktopDelivery {
   async take(signal, resumable = false) {
     this.waiters++;
     try { return await this.store.onUpdate('event', () => this.store.transaction(() => {
+      if (!this.store.featureEnabled('desktop_sidecar')) return null;
       const job = this.store.get(`SELECT e.seq, e.thread, e.kind, t.conversation FROM events e
         JOIN push_targets t ON t.thread = e.thread
         LEFT JOIN push_deliveries d ON d.event = e.seq
-        WHERE t.enabled = 1 AND ${this.globalSessions ? dailyReceiptWakeFilter : receiptWakeFilter}
+        WHERE t.enabled = 1 AND ${this.globalSessions ? dailyReceiptWakeFor('t.conversation') : receiptWakeFilter}
         AND (d.state = 'retry' OR (d.event IS NULL AND e.seq > t.cursor))
         ${this.globalSessions ? `AND (
           (EXISTS (SELECT 1 FROM daily_routes r WHERE r.thread=e.thread AND r.turn=e.turn AND r.conversation=t.conversation)
@@ -99,6 +100,10 @@ export class DesktopDelivery {
 
   start(eventId) {
     if (!Number.isSafeInteger(eventId)) throw new BridgeError('INVALID_DELIVERY', 'Use the reserved event ID.');
+    if (!this.store.featureEnabled('desktop_sidecar')) {
+      this.store.run("UPDATE push_deliveries SET state='retry' WHERE event=? AND state='reserved'", eventId);
+      return { eventId, skipped: true };
+    }
     const updated = this.store.run("UPDATE push_deliveries SET state = 'claimed' WHERE event = ? AND state = 'reserved'", eventId);
     if (!updated.changes && this.store.get("SELECT 1 FROM push_deliveries WHERE event=? AND state='skipped'", eventId)) return { eventId, skipped: true };
     if (!updated.changes) throw new BridgeError('DELIVERY_NOT_PENDING', 'The event is no longer reserved for this delivery.');

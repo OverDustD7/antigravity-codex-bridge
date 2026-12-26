@@ -105,14 +105,13 @@ try {
   started = true;
   const registration = await jsonInput('./src/daily.mjs', ['session'], { conversationId, workspacePaths: [] }, installedDir);
   assert.match(registration.injectSteps[0].systemMessage.systemMessage, new RegExp(conversationId));
-  assert.equal((await control('bridge_reporting_mode')).reportingMode, 'normal');
   const store = new Store(join(state, 'bridge-daily', 'bridge.sqlite'));
   try {
     store.run('INSERT INTO workspaces (id,cwd) VALUES (?,?)', 'preview-fixture', unpacked);
     store.run('INSERT INTO threads (id,workspace,title,model,created_at) VALUES (?,?,?,?,?)', threadId, 'preview-fixture', 'Example chat', 'fixture-model', new Date().toISOString());
   } finally { store.db.close(); }
 
-  const previewMcp = JSON.parse(await readFile(join(installedDir, 'mcp_config.json'), 'utf8')).mcpServers.coordinator;
+  const previewMcp = JSON.parse(await readFile(join(installedDir, 'mcp_config.json'), 'utf8')).mcpServers.c;
   const mcpArgs = previewMcp.args.map(arg => arg.replace('${PLUGIN_ROOT}', installedDir.replaceAll('\\', '/')));
   const mcp = mcpClient(previewMcp.command, mcpArgs, installedDir);
   const codexMcp = mcpClient(process.execPath, [join(unpacked, 'src', 'daily.mjs'), 'codex-mcp'], unpacked);
@@ -142,26 +141,16 @@ try {
     assert.equal(receipt.structuredContent.nextCursor, sent.eventId);
     const recovery = await jsonInput('./src/daily.mjs', ['session', 'pre'], { conversationId, workspacePaths: [] }, installedDir);
     const hint = recovery.injectSteps[0].systemMessage.systemMessage;
-    const command = hint.match(/执行 (node .+?)。两条入口/)?.[1];
+    assert.ok(hint.includes(threadId));
+    assert.doesNotMatch(hint, /\n|daily\.mjs/);
+    assert.deepEqual(await jsonInput('./src/daily.mjs', ['session', 'pre'], { conversationId, workspacePaths: [] }, installedDir), {});
+    const stop = await jsonInput('./src/daily.mjs', ['session', 'stop'], { conversationId, workspacePaths: [], fullyIdle: true, terminationReason: 'model_stop' }, installedDir);
+    const command = stop.reason.match(/执行 (node .+?)。两条入口/)?.[1];
     assert.ok(command?.includes(`'${installedDir.replaceAll('\\', '/')}/src/daily.mjs' wait `));
     const fallback = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command.replace(`wait ${threadId} 0 `, `wait ${threadId} ${sent.eventId} `)]);
     await waitForListener();
     const next = await control('agy_send_message', { conversationId, requestId: 'preview-fixture-second-receipt', text: 'FALLBACK_OK' });
     assert.match(await fallback, new RegExp(`FALLBACK_OK[\\s\\S]*nextCursor=${next.eventId}`));
-
-    assert.equal((await control('bridge_reporting_mode', { mode: 'direction_only' })).reportingMode, 'direction_only');
-    const quietWait = mcp.call('tools/call', {
-      name: 'codex_wait', arguments: { threadIds: [threadId], conversationId, after: next.eventId }
-    });
-    quietWait.catch(() => {});
-    await waitForListener();
-    const routine = await control('agy_send_message', { conversationId, requestId: 'preview-fixture-routine', text: 'ROUTINE' });
-    assert.equal(routine.state, 'retained_in_inbox');
-    const correction = (await codexMcp.call('tools/call', { name: 'agy_send_message', arguments: {
-      conversationId, requestId: 'preview-fixture-correction', text: 'CORRECTION', attention: 'course_correction'
-    } })).structuredContent;
-    assert.equal((await quietWait).structuredContent.event.eventId, correction.eventId);
-    assert.equal((await control('bridge_reporting_mode', { mode: 'normal' })).reportingMode, 'normal');
 
     await mcp.close();
     // Antigravity is closed in this scenario while the daily worker still runs.

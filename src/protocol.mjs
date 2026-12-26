@@ -1,3 +1,5 @@
+import { scriptCommand } from './config.mjs';
+
 export class BridgeError extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
@@ -17,6 +19,7 @@ const threadIds = { type: 'array', minItems: 1, maxItems: 8, items: threadId };
 const optionalModel = { model: id, effort };
 const purpose = { enum: ['message', 'coordination'] };
 const correctionAttention = { enum: ['course_correction'], description: 'Use only when a material deviation from the agreed direction needs a timely decision.' };
+const messageAttention = { enum: ['course_correction', 'blocker'], description: 'Use for a material course correction or a blocker that actually needs coordination.' };
 const schema = (properties = {}, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const tool = (name, description, properties, required, options = {}) => ({ name, description, inputSchema: schema(properties, required), ...options });
 const change = (name, description, properties, required) => tool(name, description, { requestId, ...properties }, ['requestId', ...required]);
@@ -33,7 +36,7 @@ export const feedbackSchema = schema({
   impact: summary
 }, ['kind', 'summary']);
 
-export const milestoneContinuation = 'Milestone reporting is an additional progress update. Continue the next authorized step in this same turn and keep the original event listener for work in flight.';
+export const milestoneContinuation = 'A milestone is a progress update. Continue the next authorized step in this same turn if it remains part of the current assignment. End the turn after delivering the assignment. Keep waiting or take on later work only when explicitly authorized.';
 export const milestoneCadence = [
   'Each progress message can wake Gemini, including direct messages. Combine nearby steps and short stages in project notes, even when each passes its own technical acceptance.',
   'Send one consolidated milestone at an agreed larger roadmap checkpoint. During a long stage, check in early only if waiting would delay a useful course correction. Bundle consecutive findings that support the same project goal or writing argument.',
@@ -41,32 +44,32 @@ export const milestoneCadence = [
   'Send blockers that need coordination, major decisions, timely course corrections, writing handoffs, requested replies, and final delivery when they arise.',
   'Include the result, key evidence, and next step.'
 ].join(' ');
-export const agyMessageUse = `Use direct messaging for independent coordination. Apply the shared reporting cadence to any progress update sent here. ${milestoneCadence}`;
-export const antigravityCadence = '例行进度按原 Codex 会话的实际推进日合并为 1–2 次同步。普通消息和阶段回执合并计入。无实质进展时留在项目记录，收到汇报后一次说清结果和下一步。';
-export const milestoneReview = '请用人话给用户讲清结果、关键证据、影响和下一步。用已确认的路线图核对本阶段目标、验收条件及关键约束。已读且未变的段落可沿用。只在方向重大偏移或证据支持更好的下一步时联系原 Codex 聊天。Codex 继续执行，无需阶段确认。';
+export const agyMessageUse = `Check the feature switches returned by agy_list_listeners before sending. When routine_reports is off, keep routine progress in project notes. Use attention: course_correction or blocker only for matters that require coordination. For explicitly authorized ongoing work, apply the shared cadence when routine_reports is on. ${milestoneCadence}`;
+export const antigravityCadence = '明确授权的持续任务按原 Codex 会话的实际推进日合并为 1–2 次例行同步。单次委派完成后简洁回传，收到汇报后一次说清结果和下一步。';
+export const milestoneReview = '请用人话给用户讲清结果、关键证据、影响和下一步。用已确认的路线图核对本阶段目标、验收条件及关键约束。已读且未变的段落可沿用。只在方向重大偏移或证据支持更好的下一步时联系原 Codex 聊天。根据本次授权判断是否还有后续工作。';
 
 export const feedbackTool = {
   type: 'function', name: 'bridge_report', deferLoading: false,
-  description: `Send a concise paragraph to Antigravity about a milestone, final result, writing handoff, blocker or consequential decision. ${milestoneCadence} ${milestoneContinuation} For a route question, include the evidence or roadmap location.`,
+  description: `Send a concise paragraph to Antigravity about a milestone, final result, writing handoff, blocker or consequential decision. For explicitly authorized ongoing work: ${milestoneCadence} ${milestoneContinuation} For a route question, include the evidence or roadmap location.`,
   inputSchema: feedbackSchema
 };
 
 export const feedbackScriptSchema = schema({ threadId, turnId: threadId, reportId: id, feedback: feedbackSchema }, ['threadId', 'turnId', 'reportId', 'feedback']);
 export const nativeFeedbackPrefix = 'AGY_CODEX_FEEDBACK_V1 ';
 export const resumableWaits = new Set(['codex_wait', 'codex_wait_dispatch', 'codex_panel_wait', 'desktop_take']);
-
-export function receiptText({ event, nextCursor }) {
-  if (event.kind === 'agy_message') return `${event.summary}\n\n会话消息 #${event.eventId} · nextCursor=${nextCursor}`;
+export function receiptText({ event, nextCursor, conversationId }) {
+  const origin = conversationId ? ` · Antigravity conversationId=${conversationId}` : '';
+  if (event.kind === 'agy_message') return `${event.summary}\n\n会话消息 #${event.eventId} · nextCursor=${nextCursor}${origin}`;
   const artifacts = event.artifacts?.length ? `产物 ${event.artifacts.join('、')}` : '';
   const prose = [event.summary, event.notice, event.finalOutput, event.evidence, artifacts, event.error,
     event.kind === 'milestone' && milestoneReview].filter(Boolean).join('\n\n');
-  return `${prose}\n\n回执 #${event.eventId} · ${event.kind} · threadId=${event.threadId} · nextCursor=${nextCursor}`.trim();
+  return `${prose}\n\n回执 #${event.eventId} · ${event.kind} · Codex threadId=${event.threadId} · nextCursor=${nextCursor}${origin}`.trim();
 }
 
 export const agyMessagingTools = [
   tool('agy_list_listeners', 'List the currently reachable Antigravity conversations and their listening paths.'),
   change('agy_send_message', `Send a short message to one listening Antigravity conversation by ID. ${agyMessageUse}`,
-    { conversationId: id, text: summary, attention: correctionAttention }, ['conversationId', 'text']),
+    { conversationId: id, text: summary, attention: messageAttention }, ['conversationId', 'text']),
   tool('agy_message_status', 'Check delivery of a message using its original request ID.', { requestId }, ['requestId'])
 ];
 
@@ -119,7 +122,8 @@ export function validate(spec, value, path = 'arguments') {
       validate(spec.properties[key], child, `${path}.${key}`);
     }
   } else if (spec.type === 'string') {
-    if (typeof value !== 'string' || value.trim().length < spec.minLength || value.length > spec.maxLength) invalid();
+    if (typeof value !== 'string' || value.trim().length < spec.minLength || value.length > spec.maxLength ||
+        (spec.pattern && !new RegExp(spec.pattern).test(value))) invalid();
   } else if (spec.type === 'integer') {
     if (!Number.isSafeInteger(value) || value < spec.minimum || value > spec.maximum) invalid();
   } else if (spec.type === 'boolean') {

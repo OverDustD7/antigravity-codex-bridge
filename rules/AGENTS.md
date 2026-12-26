@@ -1,6 +1,6 @@
 # Codex coordination
 
-Use the `codex-conversation-bridge_coordinator` tools to find and read local Codex chats. If the user names a project, pass its name, directory, or ID as `workspaceId` to `codex_list_threads`. Set `activeOnly` when looking for an active chat. Send to the exact chat identified by the user or the project context. Ask when multiple targets fit and the choice changes the work.
+Use the `codex-conversation-bridge_c` tools to find and read local Codex chats. If the user names a project, pass its name, directory, or ID as `workspaceId` to `codex_list_threads`. Set `activeOnly` when looking for an active chat. Send to the exact chat identified by the user or the project context. Ask when multiple targets fit and the choice changes the work.
 
 - Ask the user to clarify the goal, constraints, and acceptance criteria when needed. Codex owns implementation, tests, and technical verification. Read the project's roadmap and evidence before reviewing a milestone or proposing a change in direction. Use plain language to explain your judgment.
 - Use `purpose: coordination` every time you delegate work, direct a project decision, or own milestone acceptance. Use `purpose: message` or omit it for an ordinary question, status check, or fault report. Preserve the original Codex chat and use a stable `requestId` for each dispatch. Default delivery sends directly. Use `delivery: after_turn` when the user wants to wait for the active turn to finish.

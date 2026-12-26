@@ -3,7 +3,7 @@ import { request } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { existsSync, readFileSync } from 'node:fs';
-import { brokerRuntime, daily, localKey, nativeDesktopSelection, nativeDesktopSession, pipe, pipeFor, root, runtime, runtimeProtocol } from './config.mjs';
+import { brokerRuntime, daily, localKey, nativeDesktopDiscovery, nativeDesktopSelection, nativeDesktopSession, pipe, pipeFor, root, runtime, runtimeProtocol } from './config.mjs';
 import { resumableWaits } from './protocol.mjs';
 import { sharedEndpoint } from './shared-desktop-host.mjs';
 
@@ -15,6 +15,7 @@ function call(path, data, signal, socketPath = pipe, key = localKey()) {
       response.on('data', chunk => chunks.push(chunk));
       response.on('error', reject);
       response.on('end', () => {
+        if (response.statusCode === 403) { resolve({ ok: false, code: 'LOCAL_AUTH_REQUIRED' }); return; }
         try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
         catch (error) { reject(error); }
       });
@@ -24,17 +25,31 @@ function call(path, data, signal, socketPath = pipe, key = localKey()) {
   });
 }
 
+function desktopConnection({ pid, endpoint }) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  process.kill(pid, 0);
+  return { endpoint: sharedEndpoint(endpoint), desktopTransport: 'official_desktop' };
+}
+
 export async function existingSharedConnection() {
   try {
-    const { pid, endpoint } = JSON.parse(readFileSync(nativeDesktopSession, 'utf8'));
-    if (Number.isSafeInteger(pid) && pid > 0) {
-      process.kill(pid, 0);
-      return { endpoint: sharedEndpoint(endpoint), desktopTransport: 'official_desktop' };
-    }
+    const connection = desktopConnection(JSON.parse(readFileSync(nativeDesktopSession, 'utf8')));
+    if (connection) return connection;
   } catch (error) {
     if (!['ENOENT', 'ESRCH'].includes(error.code)) throw error;
   }
-  if (existsSync(nativeDesktopSelection)) throw new Error('Open Codex normally and wait for its desktop App Server to connect.');
+  try {
+    const key = readFileSync(join(brokerRuntime, 'control.key'), 'utf8');
+    const live = await call('/native-desktop', undefined, AbortSignal.timeout(1500), nativeDesktopDiscovery, key);
+    if (live.code === 'LOCAL_AUTH_REQUIRED') throw new Error('The local Codex desktop discovery endpoint rejected the bridge key.');
+    const connection = desktopConnection(live);
+    if (connection) return connection;
+  } catch (error) {
+    if (!listenerUnavailable(error) && error.code !== 'ESRCH') throw error;
+  }
+  if (existsSync(nativeDesktopSelection)) {
+    throw new Error('The bridge could not discover the official Codex desktop App Server. An already open desktop may need a full exit and one normal reopen to load the current adapter.');
+  }
   const callBroker = (name, key) => call('/invoke', { name, args: {} }, AbortSignal.timeout(8000), pipeFor(brokerRuntime), key);
   const key = readFileSync(join(brokerRuntime, 'control.key'), 'utf8');
   const status = await callBroker('desktop_shared_status', key);

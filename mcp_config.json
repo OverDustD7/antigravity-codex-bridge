@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "coordinator": {
+    "c": {
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/src/daily.mjs",

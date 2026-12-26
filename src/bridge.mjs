@@ -194,7 +194,7 @@ export class Bridge {
 
   thread(id) {
     const row = this.store.get('SELECT rowid AS seq, * FROM threads WHERE id = ?', id);
-    if (!row) throw new BridgeError('THREAD_OUTSIDE_BRIDGE', 'This thread is not registered with this bridge. Existing desktop and DSH threads are untouched.');
+    if (!row) throw new BridgeError('THREAD_OUTSIDE_BRIDGE', 'This thread is not registered with this bridge.');
     return row;
   }
 
@@ -545,12 +545,13 @@ export class Bridge {
     this.captureNativeFeedbackText(threadId, turnId, item.aggregatedOutput, recovered);
   }
 
-  captureNativeFeedbackText(threadId, turnId, output, recovered = false) {
+  captureNativeFeedbackText(threadId, turnId, output, recovered = false, accept = null) {
     for (const line of output.split(/\r?\n/).map(line => line.trimStart())) {
       if (!line.startsWith(nativeFeedbackPrefix)) continue;
       try {
         const { reportId, feedback } = JSON.parse(line.slice(nativeFeedbackPrefix.length));
         validate(feedbackScriptSchema, { threadId, turnId, reportId, feedback });
+        if (accept && !accept(reportId, feedback)) continue;
         this.report(threadId, turnId, `script:${reportId}`, feedback, 'codex_feedback_script', recovered);
       } catch (error) {
         if (!(error instanceof SyntaxError || error instanceof BridgeError || error instanceof TypeError)) throw error;
@@ -576,7 +577,7 @@ export class Bridge {
           this.store.get('SELECT 1 FROM events WHERE thread = ? AND key = ?', threadId, `lost:${turn.id}`);
         const kind = !activeReport ? 'turn_fallback' : turn.status === 'completed' ? 'turn_completed' : 'turn_error';
         const notice = turn.status === 'completed'
-          ? (activeReport ? 'Codex 本回合已结束。请按原任务核对是否还有待办。' : 'Codex 本回合已结束，未调用反馈工具。以下为原生最终输出。')
+          ? (activeReport ? 'Codex 本回合已结束。请按原任务核对是否还有待办。' : 'Codex 本回合已结束，桥未收到有效的主动回执。以下为原生最终输出。')
           : 'Codex 本回合未正常完成。请按原任务核对是否需要接续。';
         this.store.event(threadId, turn.id, `closed:${turn.id}`, kind, {
           source: 'codex_native_turn', activeReport, status: turn.status, finalOutput: shorten(text),
@@ -699,6 +700,12 @@ export class Bridge {
     if (name === 'agy_watch_guard') return { missing: this.agyWatch.guard(args.conversationId) };
     if (name === 'desktop_recover_deliveries') return this.desktop.recover();
     if (name === 'desktop_take') return this.desktop.take(signal, args.resumable === true);
+    if (name === 'desktop_read_delivery') {
+      const pending = this.store.get(`SELECT 1 FROM push_deliveries d JOIN events e ON e.seq=d.event
+        WHERE d.event=? AND e.thread=? AND d.state IN ('reserved','claimed','skipped')`, args.eventId, args.threadId);
+      if (!pending) throw new BridgeError('DELIVERY_NOT_PENDING', 'Use the receipt reserved for this Sidecar delivery.');
+      return this.invoke('codex_inbox', args, signal);
+    }
     if (name === 'desktop_delivery_start') return this.desktop.start(args.eventId);
     if (name === 'desktop_finish') return this.desktop.finish(args);
     if (name === 'desktop_operator_configure') return this.operator.configure(args);
@@ -843,7 +850,7 @@ export class Bridge {
             sidebarStatus: 'desktop_catalog_sync'
           };
         });
-      case 'codex_wait_dispatch': return this.operator.wait(args.requestId, signal);
+      case 'codex_wait_dispatch': return this.operator.wait(args.requestId, signal, true);
       case 'codex_wait':
       case 'codex_panel_wait': {
         args.threadIds.forEach(id => this.receiptThread(id));
@@ -851,7 +858,7 @@ export class Bridge {
           if (args.threadIds.length !== 1) throw new BridgeError('AGY_WATCH_SINGLE_THREAD', 'Register each Codex chat separately.');
           return this.agyWatch.wait(args.conversationId, args.threadIds[0], args.after ?? 0, signal);
         }
-        return this.store.wait(args.threadIds, args.after ?? 0, signal);
+        return this.store.wait(args.threadIds, args.after ?? 0, signal, name === 'codex_panel_wait' ? '' : undefined, name);
       }
       case 'codex_pause_receipt_watch': {
         const watch = this.agyWatch.pause(args.conversationId, threadId);

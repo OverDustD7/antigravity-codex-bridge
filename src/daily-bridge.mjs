@@ -8,8 +8,9 @@ import { NativeRequestNotSentError } from './codex.mjs';
 import { scriptCommand } from './config.mjs';
 import { DailyWatch } from './daily-watch.mjs';
 import { DesktopDelivery } from './desktop.mjs';
+import { reportFeature, retainedReport } from './features.mjs';
 import { watchNativeFeedback } from './native-feedback.mjs';
-import { agyMessagingTools, BridgeError, milestoneCadence, milestoneContinuation, tools, validate } from './protocol.mjs';
+import { agyMessagingTools, BridgeError, milestoneCadence, tools, validate } from './protocol.mjs';
 import { dailyReceiptWakeFilter, dailyReplyTarget } from './store.mjs';
 
 const specs = new Map([...tools, ...agyMessagingTools].map(tool => [tool.name, tool.inputSchema]));
@@ -35,14 +36,17 @@ const sameProjectRoots = (saved, native) => saved.length === native.length && sa
 });
 const byRecent = (a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
 const activeFirst = (a, b) => Number(b.status === 'active') - Number(a.status === 'active');
-const coordinationIntro = directionOnly => [
-  'Antigravity now coordinates requirements and reviews direction for this original Codex chat. Keep your project rules, model, technical ownership and any existing DSH session and listeners.',
-  directionOnly
-    ? 'Gemini quota protection is active. Keep routine progress in project notes. Send user-requested replies with replyToRequestId. Mark material course corrections with attention: course_correction, using a decision receipt or agy_send_message. The bridge still delivers watched turn endings. Continue authorized work and keep existing listeners.'
-    : `${milestoneCadence} Combine the last milestone with the final report when they overlap.`,
-  `${milestoneContinuation} Continue all previously authorized work without waiting for milestone acknowledgment. When only a real dependency remains, keep the original native wait if available. End the turn only when the full authorized task is complete, the user asks to pause or stop, or a real blocker leaves no useful authorized work or native wait.`,
-  'Gemini checks the agreed roadmap and evidence, explains each milestone in plain language for the user, and contacts you about it only for major drift or an evidence-backed improvement to the next step.',
-  `To report explicitly from Windows, send the paragraph via stdin to ${scriptCommand('daily.mjs')} feedback --native-output REPORT_ID --text KIND.`
+const coordinationIntro = (routine, ends, interruptions) => [
+  'Antigravity coordinates the user’s requirements and acceptance. Codex takes the engineering assignment defined in this message.',
+  'Keep the current model and follow the project rules. Respect the assignment scope and existing workflows.',
+  'Complete this assignment, send a concise result when requested, and end the turn. Continue into later work or keep a native wait only when explicitly authorized as ongoing work.',
+  routine
+    ? `For explicitly authorized ongoing work: ${milestoneCadence} Combine overlapping milestone and final reports.`
+    : 'Routine reports are temporarily off. Keep progress in project notes and report material drift, major decisions, or blockers that need help.',
+  ends ? 'The bridge can deliver ordinary completion notices.' : 'Ordinary completed turns stay in the inbox without waking Gemini.',
+  interruptions ? 'Confirmed failed and interrupted turns can wake Gemini.' : 'Automatic interruption notices are off. Report any genuine blocker that requires coordination explicitly.',
+  'Gemini reviews the evidence against the agreed roadmap and explains the findings to the user. Use replyToRequestId for explicitly requested replies.',
+  `To report explicitly from Windows, send the paragraph via stdin to ${scriptCommand('daily.mjs')} feedback --native-output REPORT_ID --text KIND. Return the full AGY_CODEX_FEEDBACK_V1 JSON line verbatim in the exec tool output. emitted_for_native_bridge only confirms emission; an eventId confirms storage.`
 ].join('\n');
 
 export class DailyBridge extends Bridge {
@@ -274,6 +278,24 @@ export class DailyBridge extends Bridge {
       SELECT 1 FROM turns WHERE thread=? AND status IN ('inProgress','uncertain') LIMIT 1`, threadId, threadId);
   }
 
+  captureWatchedFeedback(threadId, turnId, output, direct) {
+    if (direct) return this.captureNativeFeedbackText(threadId, turnId, output, true);
+    // A wrapper can hide the script invocation. Require its emission confirmation
+    // and a requested reply already bound to this native thread and turn.
+    const emitted = new Set();
+    for (const line of output.split(/\r?\n/)) {
+      if (!line.includes('emitted_for_native_bridge')) continue;
+      let result;
+      try { result = JSON.parse(line); } catch { continue; }
+      if (result?.ok === true && result.state === 'emitted_for_native_bridge') emitted.add(result.reportId);
+    }
+    this.captureNativeFeedbackText(threadId, turnId, output, true, (reportId, feedback) =>
+      emitted.has(reportId) && !!feedback.replyToRequestId && this.store.get(
+        'SELECT 1 FROM daily_queue q JOIN daily_report_requests r ON r.request=q.id WHERE q.id=? AND q.thread=? AND q.turn=?',
+        feedback.replyToRequestId, threadId, turnId
+      ));
+  }
+
   async followNativeFeedback(threadId) {
     if (this.feedbackWatches.has(threadId)) return this.feedbackWatches.get(threadId);
     const { path } = await this.nativeThread(threadId);
@@ -285,8 +307,8 @@ export class DailyBridge extends Bridge {
       this.feedbackWatches.delete(threadId);
     };
     try {
-      const watcher = watchNativeFeedback(path, (turnId, output) => {
-        if (!this.closed && this.hasRoute(threadId, turnId)) this.captureNativeFeedbackText(threadId, turnId, output, true);
+      const watcher = watchNativeFeedback(path, (turnId, output, direct) => {
+        if (!this.closed && this.hasRoute(threadId, turnId)) this.captureWatchedFeedback(threadId, turnId, output, direct);
       }, reportError);
       this.feedbackWatches.set(threadId, watcher);
       return watcher;
@@ -449,7 +471,15 @@ export class DailyBridge extends Bridge {
 
   async sendDailyMessage(args) {
     const { threadId, conversationId, requestId, decisionEventId, expectReport } = args;
-    this.agyWatch.check(conversationId, threadId);
+    try {
+      this.agyWatch.check(conversationId);
+    } catch (error) {
+      if (error.code !== 'DESKTOP_SESSION_UNREGISTERED') throw error;
+      this.store.run("UPDATE actions SET state='unsent' WHERE id=?", requestId);
+      const suppliedId = uuid.test(conversationId ?? '') ? `Received conversationId=${conversationId}.` : 'The supplied conversationId is missing or malformed.';
+      throw new BridgeError(error.code,
+        `No message was dispatched. ${suppliedId} Copy the complete conversationId from the current Antigravity hook or its latest codex_wait result. If only registration was missing, retry with the original request ID and identical arguments. If the conversationId changes, use a new request ID.`);
+    }
     const native = await this.nativeThread(threadId);
     const thread = this.track(native);
     if (thread.archived) throw new BridgeError('THREAD_ARCHIVED', 'Restore the selected Codex chat before sending.');
@@ -473,10 +503,12 @@ export class DailyBridge extends Bridge {
       : '';
     const decision = decisionEventId ? `\nCoordinator reply to decision #${decisionEventId}. Apply the existing task authorization.` : '';
     const report = expectReport
-      ? `The user explicitly requested a reply for ${JSON.stringify(requestId)}. When ready, send a single JSON receipt with kind, summary, and replyToRequestId set to that exact ID via ${scriptCommand('daily.mjs')} feedback --native-output REPORT_ID --stdin. It goes to the requesting Antigravity chat. Continue the authorized task after reporting.`
+      ? `The user explicitly requested a reply for ${JSON.stringify(requestId)}. When ready, send one JSON receipt with kind, summary, and replyToRequestId set to that exact ID via ${scriptCommand('daily.mjs')} feedback --native-output REPORT_ID --stdin. Pass stdout through to the exec tool result, including the full AGY_CODEX_FEEDBACK_V1 JSON line. emitted_for_native_bridge does not confirm delivery. Any remaining authorized work should continue after reporting.`
       : '';
     const input = actionInput([
-      marker && `${marker}\n${coordinationIntro(this.store.reportingMode() === 'direction_only')}${decision}`,
+      marker && [marker, this.store.featureEnabled('coordination_context')
+        ? coordinationIntro(this.store.reportsFor('routine_reports', threadId), this.store.reportsFor('turn_end_reports', threadId),
+          this.store.featureEnabled('turn_interruption_reports')) : '', decision].filter(Boolean).join('\n'),
       report, args.prompt
     ].filter(Boolean).join('\n\n'));
     this.store.transaction(() => {
@@ -649,14 +681,16 @@ export class DailyBridge extends Bridge {
     if (specs.has(name)) validate(specs.get(name), args);
     const { threadId, conversationId } = args;
     switch (name) {
-      case 'agy_list_listeners': return { listeners: this.listAgyListeners(), reportingMode: this.store.reportingMode() };
+      case 'agy_list_listeners': return { listeners: this.listAgyListeners(), reportingMode: this.store.reportingMode(), features: this.store.features };
       case 'agy_send_message': return this.action(name, args, () => this.sendAgyMessage(args));
       case 'agy_message_status': return this.messageStatus(args.requestId);
       case 'bridge_reporting_mode':
-        validate({ type: 'object', properties: { mode: { enum: ['normal', 'direction_only'] } }, additionalProperties: false }, args);
+        validate({ type: 'object', properties: { mode: { enum: ['normal', 'direction_only', 'critical_only'] } }, additionalProperties: false }, args);
         return { reportingMode: args.mode ? this.store.setReportingMode(args.mode) : this.store.reportingMode() };
       case 'agy_watch_status':
-        return { watches: this.agyWatch.status(conversationId), reportingMode: this.store.reportingMode() };
+        return { watches: this.agyWatch.status(conversationId), reportingMode: this.store.reportingMode(), features: this.store.features };
+      case 'agy_watch_pre_reminder':
+        return { missing: this.agyWatch.guard(conversationId, true) };
       case 'bridge_status':
         await this.connectDaily();
         return { backend: 'existing_shared_codex_desktop', desktopTransport: this.desktopTransport,
@@ -684,6 +718,7 @@ export class DailyBridge extends Bridge {
           () => !this.store.get('SELECT 1 FROM daily_queue WHERE id = ?', args.requestId));
       case 'codex_wait_dispatch': {
         const status = () => {
+          if (!this.store.featureEnabled('codex_wait_dispatch')) return;
           const row = this.store.get('SELECT * FROM daily_queue WHERE id=?', args.requestId);
           if (!row) throw new BridgeError('DISPATCH_NOT_FOUND', 'Use the original daily request ID.');
           return row.turn && { requestId: row.id, threadId: row.thread, turnId: row.turn, accepted: true, state: 'accepted' };

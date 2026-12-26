@@ -14,16 +14,20 @@ export function rawFeedbackReader(receive) {
   const calls = new Map();
   return (turnId, item) => {
     if (!turnId || !item?.call_id) return;
-    if (item.type === 'custom_tool_call' && item.name === 'exec' && isNativeFeedbackCommand(item.input)) {
-      calls.set(item.call_id, turnId);
+    if (item.type === 'custom_tool_call' && item.name === 'exec') {
+      calls.set(item.call_id, { turnId, direct: isNativeFeedbackCommand(item.input) });
       return;
     }
-    if (item.type !== 'custom_tool_call_output' || calls.get(item.call_id) !== turnId) return;
+    if (item.type !== 'custom_tool_call_output') return;
+    const call = calls.get(item.call_id);
+    if (call?.turnId !== turnId) return;
     calls.delete(item.call_id);
     const output = Array.isArray(item.output)
       ? item.output.filter(part => part.type === 'input_text' && typeof part.text === 'string').map(part => part.text).join('\n')
       : item.output;
-    if (typeof output === 'string') receive(turnId, output);
+    if (typeof output === 'string' && (call.direct || output.includes('emitted_for_native_bridge'))) {
+      receive(turnId, output, call.direct);
+    }
   };
 }
 

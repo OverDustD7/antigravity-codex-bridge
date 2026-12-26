@@ -1,9 +1,11 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
-import { brokerRuntime, nativeDesktopSession } from './config.mjs';
+import { brokerRuntime, localKey, nativeDesktopDiscovery, nativeDesktopSession } from './config.mjs';
 import { startSharedDesktopHost } from './shared-desktop-host.mjs';
 
 const [savedExecutable, ...args] = process.argv.slice(2);
@@ -12,6 +14,22 @@ const executable = existsSync(savedExecutable ?? '') ? savedExecutable : execFil
   '$app = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1; if ($app) { Join-Path $app.InstallLocation "app/resources/codex.exe" }'
 ], { encoding: 'utf8', windowsHide: true }).trim();
 if (!isAbsolute(executable ?? '')) throw new Error('The desktop adapter needs the absolute path to the official Codex CLI.');
+
+function offerDiscovery(registration) {
+  const key = Buffer.from(`Bearer ${localKey(brokerRuntime)}`);
+  const server = createServer((request, response) => {
+    const supplied = Buffer.from(request.headers.authorization ?? '');
+    if (supplied.length !== key.length || !timingSafeEqual(supplied, key)) {
+      response.writeHead(403).end();
+    } else if (request.method !== 'GET' || request.url !== '/native-desktop') {
+      response.writeHead(404).end();
+    } else {
+      response.writeHead(200, { 'Content-Type': 'application/json' }).end(registration);
+    }
+  });
+  server.on('error', error => console.error(`Codex desktop discovery unavailable (${error.code ?? 'ERROR'}).`));
+  return server.listen(nativeDesktopDiscovery);
+}
 
 const listen = args.findIndex(arg => arg === '--listen' || arg.startsWith('--listen='));
 const address = listen < 0 ? 'stdio://' : args[listen].split('=')[1] ?? args[listen + 1];
@@ -30,6 +48,7 @@ if (!desktop) {
   const registration = JSON.stringify({ pid: process.pid, endpoint: host.endpoint });
   let lines;
   let published = false;
+  let discovery;
   const removeRegistration = () => {
     try {
       if (readFileSync(nativeDesktopSession, 'utf8') === registration) rmSync(nativeDesktopSession, { force: true });
@@ -43,6 +62,8 @@ if (!desktop) {
       if (!published && initializeId !== undefined) {
         const reply = JSON.parse(data);
         if (reply.id === initializeId && reply.result) {
+          try { discovery = offerDiscovery(registration); }
+          catch (error) { console.error(`Codex desktop discovery could not start (${error.code ?? 'ERROR'}).`); }
           try {
             mkdirSync(brokerRuntime, { recursive: true, mode: 0o700 });
             const temporary = `${nativeDesktopSession}.${process.pid}.tmp`;
@@ -68,6 +89,8 @@ if (!desktop) {
     });
     await Promise.race([once(lines, 'close'), once(peer, 'close'), host.closed]);
   } finally {
+    discovery?.close();
+    discovery?.closeAllConnections();
     if (published) removeRegistration();
     lines?.close();
     process.stdin.pause();
